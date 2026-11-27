@@ -174,6 +174,10 @@ function paletteOrders(colorList) {
   orders.push(greedy);
   const byFirst = [...colorList].sort((x, y) => x.first - y.first);
   orders.push(byFirst);
+  const luma = (c) => c.r * 299 + c.g * 587 + c.b * 114;
+  orders.push([...colorList].sort((x, y) => luma(x) - luma(y) || x.a - y.a || x.first - y.first));
+  orders.push([...colorList].sort((x, y) => (x.a < 255 ? 0 : 1) - (y.a < 255 ? 0 : 1) || x.a - y.a || y.count - x.count || x.first - y.first));
+  orders.push([...colorList].sort((x, y) => (x.a < 255 ? 0 : 1) - (y.a < 255 ? 0 : 1) || luma(x) - luma(y) || x.first - y.first));
   const seen = new Set();
   return orders.filter((order) => {
     const sig = order.map((c) => c.key).join(",");
@@ -237,23 +241,50 @@ function buildCandidates(img) {
 }
 
 function filterRow(data, rowStart, prevStart, rowBytes, bpp, filter, out, outStart) {
+  if (filter === 0) {
+    for (let x = 0; x < rowBytes; x++) out[outStart + x] = data[rowStart + x];
+    return;
+  }
+  if (filter === 1) {
+    for (let x = 0; x < rowBytes; x++) {
+      const left = x >= bpp ? data[rowStart + x - bpp] : 0;
+      out[outStart + x] = (data[rowStart + x] - left) & 255;
+    }
+    return;
+  }
+  if (filter === 2) {
+    if (prevStart < 0) {
+      for (let x = 0; x < rowBytes; x++) out[outStart + x] = data[rowStart + x];
+    } else {
+      for (let x = 0; x < rowBytes; x++) out[outStart + x] = (data[rowStart + x] - data[prevStart + x]) & 255;
+    }
+    return;
+  }
+  if (filter === 3) {
+    for (let x = 0; x < rowBytes; x++) {
+      const left = x >= bpp ? data[rowStart + x - bpp] : 0;
+      const up = prevStart >= 0 ? data[prevStart + x] : 0;
+      out[outStart + x] = (data[rowStart + x] - ((left + up) >> 1)) & 255;
+    }
+    return;
+  }
   for (let x = 0; x < rowBytes; x++) {
-    const v = data[rowStart + x];
     const left = x >= bpp ? data[rowStart + x - bpp] : 0;
     const up = prevStart >= 0 ? data[prevStart + x] : 0;
     const upLeft = prevStart >= 0 && x >= bpp ? data[prevStart + x - bpp] : 0;
-    let pred = 0;
-    if (filter === 1) pred = left;
-    else if (filter === 2) pred = up;
-    else if (filter === 3) pred = (left + up) >> 1;
-    else if (filter === 4) pred = paeth(left, up, upLeft);
-    out[outStart + x] = (v - pred) & 255;
+    const p = left + up - upLeft;
+    const pa = p >= left ? p - left : left - p;
+    const pb = p >= up ? p - up : up - p;
+    const pc = p >= upLeft ? p - upLeft : upLeft - p;
+    const pred = pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft;
+    out[outStart + x] = (data[rowStart + x] - pred) & 255;
   }
 }
 
 function rowScore(out, start, rowBytes, mode) {
   if (mode === "entropy") {
-    const hist = new Uint32Array(256);
+    const hist = rowScore.hist || (rowScore.hist = new Uint32Array(256));
+    hist.fill(0);
     for (let x = 0; x < rowBytes; x++) hist[out[start + x]]++;
     let score = 0;
     for (let i = 0; i < 256; i++) if (hist[i]) score -= hist[i] * Math.log2(hist[i]);
@@ -335,7 +366,7 @@ function makeFilteredBand(candidate, width, height) {
   const band = 32;
   const rowBytes = width * candidate.bpp;
   const out = Buffer.alloc((rowBytes + 1) * height);
-  const strategies = [{ fixed: 0 }, { fixed: 2 }, { fixed: 4 }, { mode: "msad" }, { mode: "entropy" }];
+  const strategies = [{ fixed: 0 }, { fixed: 1 }, { fixed: 2 }, { fixed: 4 }, { mode: "msad" }, { mode: "entropy" }, { mode: "zeros" }];
   for (let y0 = 0; y0 < height; y0 += band) {
     const y1 = Math.min(height, y0 + band);
     const outStart = y0 * (rowBytes + 1);
@@ -404,7 +435,7 @@ for (let d = 1; d <= 32768; d++) {
   DIST_EXTRA_VAL[d] = d - DIST_BASE[idx];
 }
 
-function limitedLengths(freq, maxLen) {
+function limitedLengthsPackage(freq, maxLen) {
   const lengths = new Array(freq.length).fill(0);
   const leaves = [];
   for (let i = 0; i < freq.length; i++) if (freq[i] > 0) leaves.push({ w: freq[i], s: [i] });
@@ -432,6 +463,66 @@ function limitedLengths(freq, maxLen) {
   return lengths;
 }
 
+function limitedLengths(freq, maxLen) {
+  const lengths = new Array(freq.length).fill(0);
+  const leaves = [];
+  for (let i = 0; i < freq.length; i++) if (freq[i] > 0) leaves.push(i);
+  if (!leaves.length) return lengths;
+  if (leaves.length === 1) { lengths[leaves[0]] = 1; return lengths; }
+  const weights = freq.slice();
+  const parent = new Int32Array(freq.length + leaves.length).fill(-1);
+  const heap = leaves.slice();
+  const less = (a, b) => weights[a] < weights[b] || (weights[a] === weights[b] && a < b);
+  const siftDown = (start) => {
+    let i = start;
+    for (;;) {
+      let child = i * 2 + 1;
+      if (child >= heap.length) break;
+      if (child + 1 < heap.length && less(heap[child + 1], heap[child])) child++;
+      if (!less(heap[child], heap[i])) break;
+      const t = heap[i]; heap[i] = heap[child]; heap[child] = t;
+      i = child;
+    }
+  };
+  const siftUp = (start) => {
+    let i = start;
+    while (i > 0) {
+      const par = (i - 1) >> 1;
+      if (!less(heap[i], heap[par])) break;
+      const t = heap[i]; heap[i] = heap[par]; heap[par] = t;
+      i = par;
+    }
+  };
+  for (let i = (heap.length >> 1) - 1; i >= 0; i--) siftDown(i);
+  const popMin = () => {
+    const top = heap[0];
+    const last = heap.pop();
+    if (heap.length) { heap[0] = last; siftDown(0); }
+    return top;
+  };
+  let nextNode = freq.length;
+  while (heap.length > 1) {
+    const a = popMin();
+    const b = popMin();
+    weights[nextNode] = weights[a] + weights[b];
+    parent[a] = nextNode;
+    parent[b] = nextNode;
+    heap.push(nextNode);
+    siftUp(heap.length - 1);
+    nextNode++;
+  }
+  let maxDepth = 0;
+  for (const leaf of leaves) {
+    let depth = 0;
+    let node = leaf;
+    while (parent[node] >= 0) { depth++; node = parent[node]; }
+    lengths[leaf] = depth;
+    if (depth > maxDepth) maxDepth = depth;
+  }
+  if (maxDepth <= maxLen) return lengths;
+  return limitedLengthsPackage(freq, maxLen);
+}
+
 function canonicalCodes(lengths) {
   let max = 0;
   for (const l of lengths) if (l > max) max = l;
@@ -449,19 +540,32 @@ function canonicalCodes(lengths) {
 }
 
 class BitWriter {
-  constructor() {
-    this.bytes = [];
+  constructor(capacity = 1024) {
+    this.bytes = new Uint8Array(capacity);
+    this.pos = 0;
     this.bitbuf = 0;
     this.bitlen = 0;
+  }
+  ensure(extra) {
+    if (this.pos + extra <= this.bytes.length) return;
+    let cap = this.bytes.length * 2;
+    while (cap < this.pos + extra) cap *= 2;
+    const next = new Uint8Array(cap);
+    next.set(this.bytes.subarray(0, this.pos));
+    this.bytes = next;
   }
   writeBits(value, len) {
     this.bitbuf |= value << this.bitlen;
     this.bitlen += len;
     while (this.bitlen >= 8) {
-      this.bytes.push(this.bitbuf & 255);
+      this.ensure(1);
+      this.bytes[this.pos++] = this.bitbuf & 255;
       this.bitbuf >>>= 8;
       this.bitlen -= 8;
     }
+  }
+  writeRev(rev, len) {
+    this.writeBits(rev, len);
   }
   writeCode(code, len) {
     let rev = 0;
@@ -469,9 +573,25 @@ class BitWriter {
     this.writeBits(rev, len);
   }
   finish() {
-    if (this.bitlen > 0) this.bytes.push(this.bitbuf & 255);
-    return Buffer.from(this.bytes);
+    if (this.bitlen > 0) {
+      this.ensure(1);
+      this.bytes[this.pos++] = this.bitbuf & 255;
+    }
+    return Buffer.from(this.bytes.subarray(0, this.pos));
   }
+}
+
+function revCodes(codes, lengths) {
+  const rev = new Array(codes.length).fill(0);
+  for (let s = 0; s < codes.length; s++) {
+    const len = lengths[s];
+    if (!len) continue;
+    let r = 0;
+    const code = codes[s];
+    for (let i = 0; i < len; i++) r = (r << 1) | ((code >> i) & 1);
+    rev[s] = r;
+  }
+  return rev;
 }
 
 function rleLengths(seq) {
@@ -525,79 +645,69 @@ function adler32(data) {
 
 function findMatches(data, stride = 0) {
   const n = data.length;
-  const pairLens = [new Uint16Array(n), new Uint16Array(n)];
-  const pairDists = [new Uint16Array(n), new Uint16Array(n)];
+  const pairLens = [new Uint16Array(n), new Uint16Array(n), new Uint16Array(n), new Uint16Array(n), new Uint16Array(n)];
+  const pairDists = [new Uint16Array(n), new Uint16Array(n), new Uint16Array(n), new Uint16Array(n), new Uint16Array(n)];
   if (n < 4) return { pairLens, pairDists };
   const hashSize = 1 << 20;
   const head = new Int32Array(hashSize).fill(-1);
   const prev = new Int32Array(n).fill(-1);
   const head3 = new Int32Array(1 << 18).fill(-1);
   const prev3 = new Int32Array(n).fill(-1);
-  const rowLimit = stride > 0 ? Math.min(12, Math.floor(32768 / stride)) : 0;
-  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const smallStride = stride > 0 && stride <= 1281;
   for (let i = 0; i + 3 < n; i++) {
-    const x = (data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24)) >>> 0;
-    const h = (Math.imul(x, 2654435761) >>> 12) & (hashSize - 1);
     const maxPossible = Math.min(258, n - i);
     let bestLen = 0;
     let bestDist = 0;
-    let nearLen = 0;
-    let nearDist = 0;
+    let slotLen0 = 0; let slotLen1 = 0; let slotLen2 = 0; let slotLen3 = 0; let slotLen4 = 0;
+    let slotDist0 = 0; let slotDist1 = 0; let slotDist2 = 0; let slotDist3 = 0; let slotDist4 = 0;
+    const x = (data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24)) >>> 0;
+    const h = (Math.imul(x, 2654435761) >>> 12) & (hashSize - 1);
     let cand = head[h];
     let chain = 0;
-    let maxChain = 512;
     while (cand >= 0) {
       const dist = i - cand;
       if (dist > 32768) break;
-      if (!(bestLen > 0 && dist >= bestDist && data[cand + bestLen] !== data[i + bestLen])) {
-        let len = 0;
-        while (len + 4 <= maxPossible && view.getUint32(cand + len) === view.getUint32(i + len)) len += 4;
+      if (data[cand] === data[i] && data[cand + 1] === data[i + 1] && data[cand + 2] === data[i + 2] && data[cand + 3] === data[i + 3] && !(bestLen > 0 && dist >= bestDist && data[cand + bestLen] !== data[i + bestLen])) {
+        let len = 4;
+        while (len + 4 <= maxPossible && data[cand + len] === data[i + len] && data[cand + len + 1] === data[i + len + 1] && data[cand + len + 2] === data[i + len + 2] && data[cand + len + 3] === data[i + len + 3]) len += 4;
         while (len < maxPossible && data[cand + len] === data[i + len]) len++;
         if (len >= 3) {
-          if (len > bestLen) {
-            if (bestLen >= 3 && bestDist < dist) {
-              nearLen = bestLen;
-              nearDist = bestDist;
-            }
-            bestLen = len;
-            bestDist = dist;
-          } else if (dist < bestDist && len > nearLen) {
-            nearLen = len;
-            nearDist = dist;
-          }
+          if (len > slotLen0 || (len === slotLen0 && dist < slotDist0)) { slotLen0 = len; slotDist0 = dist; }
+          if (slotLen1 === 0 || dist < slotDist1 || (dist === slotDist1 && len > slotLen1)) { slotLen1 = len; slotDist1 = dist; }
+          if (dist <= 512 && (len > slotLen2 || (len === slotLen2 && dist < slotDist2))) { slotLen2 = len; slotDist2 = dist; }
+          if (dist <= 4096 && (len > slotLen3 || (len === slotLen3 && dist < slotDist3))) { slotLen3 = len; slotDist3 = dist; }
+          if (stride > 0 && dist === stride && len > slotLen4) { slotLen4 = len; slotDist4 = dist; }
+          if (len > bestLen || (len === bestLen && dist < bestDist)) { bestLen = len; bestDist = dist; }
         }
       }
       if (bestLen >= maxPossible) break;
-      if (bestLen >= 64) maxChain = Math.min(maxChain, 256);
-      else if (bestLen >= 32) maxChain = Math.min(maxChain, 512);
-      else if (bestLen >= 16) maxChain = Math.min(maxChain, 1024);
-      cand = prev[cand];
       chain++;
-      if (chain >= maxChain) break;
+      if (bestLen >= 64 && chain > 64) break;
+      if (bestLen >= 32 && chain > 128) break;
+      if (bestLen >= 16 && chain > (smallStride ? 512 : 128)) break;
+      if (chain > (smallStride ? 2048 : 512)) break;
+      cand = prev[cand];
     }
-    if (bestLen < 32) {
+    if (bestLen < 16) {
       const x3 = (data[i] << 16) ^ (data[i + 1] << 8) ^ data[i + 2];
       const h3 = (Math.imul(x3, 2654435761) >>> 14) & ((1 << 18) - 1);
       let cand3 = head3[h3];
       let chain3 = 0;
-      while (cand3 >= 0 && chain3 < 64) {
+      while (cand3 >= 0 && chain3 < 16) {
         const dist = i - cand3;
         if (dist > 32768) break;
-        if (!(bestLen > 0 && dist >= bestDist && data[cand3 + bestLen] !== data[i + bestLen])) {
-          let len = 0;
-          while (len < maxPossible && data[cand3 + len] === data[i + len]) len++;
-          if (len >= 3) {
-            if (len > bestLen) {
-              if (bestLen >= 3 && bestDist < dist) {
-                nearLen = bestLen;
-                nearDist = bestDist;
-              }
-              bestLen = len;
-              bestDist = dist;
-            } else if (dist < bestDist && len > nearLen) {
-              nearLen = len;
-              nearDist = dist;
-            }
+        if (data[cand3] === data[i] && data[cand3 + 1] === data[i + 1] && data[cand3 + 2] === data[i + 2]) {
+          if (!(bestLen > 0 && dist >= bestDist && data[cand3 + bestLen] !== data[i + bestLen])) {
+            let len = 3;
+            while (len < maxPossible && data[cand3 + len] === data[i + len]) len++;
+            if (len >= 3) {
+          if (len > slotLen0 || (len === slotLen0 && dist < slotDist0)) { slotLen0 = len; slotDist0 = dist; }
+          if (slotLen1 === 0 || dist < slotDist1 || (dist === slotDist1 && len > slotLen1)) { slotLen1 = len; slotDist1 = dist; }
+          if (dist <= 512 && (len > slotLen2 || (len === slotLen2 && dist < slotDist2))) { slotLen2 = len; slotDist2 = dist; }
+          if (dist <= 4096 && (len > slotLen3 || (len === slotLen3 && dist < slotDist3))) { slotLen3 = len; slotDist3 = dist; }
+          if (stride > 0 && dist === stride && len > slotLen4) { slotLen4 = len; slotDist4 = dist; }
+          if (len > bestLen || (len === bestLen && dist < bestDist)) { bestLen = len; bestDist = dist; }
+        }
           }
         }
         cand3 = prev3[cand3];
@@ -605,39 +715,32 @@ function findMatches(data, stride = 0) {
       }
     }
     if (stride > 0 && bestLen < maxPossible) {
+      const rowLimit = Math.min(smallStride ? 12 : 2, Math.floor(32768 / stride));
       for (let k = 1; k <= rowLimit; k++) {
         const rowCand = i - k * stride;
         if (rowCand < 0) break;
         const dist = i - rowCand;
         if (!(bestLen > 0 && dist >= bestDist && data[rowCand + bestLen] !== data[i + bestLen])) {
           let len = 0;
-          while (len + 4 <= maxPossible && view.getUint32(rowCand + len) === view.getUint32(i + len)) len += 4;
+          while (len + 4 <= maxPossible && data[rowCand + len] === data[i + len] && data[rowCand + len + 1] === data[i + len + 1] && data[rowCand + len + 2] === data[i + len + 2] && data[rowCand + len + 3] === data[i + len + 3]) len += 4;
           while (len < maxPossible && data[rowCand + len] === data[i + len]) len++;
           if (len >= 3) {
-            if (len > bestLen) {
-              if (bestLen >= 3 && bestDist < dist) {
-                nearLen = bestLen;
-                nearDist = bestDist;
-              }
-              bestLen = len;
-              bestDist = dist;
-            } else if (dist < bestDist && len > nearLen) {
-              nearLen = len;
-              nearDist = dist;
-            }
-          }
+          if (len > slotLen0 || (len === slotLen0 && dist < slotDist0)) { slotLen0 = len; slotDist0 = dist; }
+          if (slotLen1 === 0 || dist < slotDist1 || (dist === slotDist1 && len > slotLen1)) { slotLen1 = len; slotDist1 = dist; }
+          if (dist <= 512 && (len > slotLen2 || (len === slotLen2 && dist < slotDist2))) { slotLen2 = len; slotDist2 = dist; }
+          if (dist <= 4096 && (len > slotLen3 || (len === slotLen3 && dist < slotDist3))) { slotLen3 = len; slotDist3 = dist; }
+          if (stride > 0 && dist === stride && len > slotLen4) { slotLen4 = len; slotDist4 = dist; }
+          if (len > bestLen || (len === bestLen && dist < bestDist)) { bestLen = len; bestDist = dist; }
+        }
         }
         if (bestLen >= maxPossible) break;
       }
     }
-    if (bestLen >= 3) {
-      pairLens[0][i] = bestLen;
-      pairDists[0][i] = bestDist;
-    }
-    if (nearLen >= 3 && nearDist !== bestDist) {
-      pairLens[1][i] = nearLen;
-      pairDists[1][i] = nearDist;
-    }
+    if (slotLen0 >= 3) { pairLens[0][i] = slotLen0; pairDists[0][i] = slotDist0; }
+    if (slotLen1 >= 3) { pairLens[1][i] = slotLen1; pairDists[1][i] = slotDist1; }
+    if (slotLen2 >= 3) { pairLens[2][i] = slotLen2; pairDists[2][i] = slotDist2; }
+    if (slotLen3 >= 3) { pairLens[3][i] = slotLen3; pairDists[3][i] = slotDist3; }
+    if (slotLen4 >= 3) { pairLens[4][i] = slotLen4; pairDists[4][i] = slotDist4; }
     prev[i] = head[h];
     head[h] = i;
     const x3 = (data[i] << 16) ^ (data[i + 1] << 8) ^ data[i + 2];
@@ -685,7 +788,7 @@ function countFreq(data, choices, start = 0, end = data.length) {
   return { lit, dist };
 }
 
-const LEN_CANDIDATES = [3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 22, 30, 42, 58, 82, 114, 162, 226, 258];
+const LEN_CANDIDATES = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 36, 40, 48, 58, 72, 92, 114, 144, 180, 226, 258];
 
 function optimalChoicesBlock(data, matches, litLengths, distLengths, start, end, choiceLen, choiceDist) {
   const size = end - start;
@@ -694,20 +797,30 @@ function optimalChoicesBlock(data, matches, litLengths, distLengths, start, end,
   for (let s = 0; s < 288; s++) litCost[s] = litLengths[s] || 15;
   const lenCost = new Int32Array(259);
   for (let len = 3; len <= 258; len++) lenCost[len] = litCost[LEN_CODE[len]] + LEN_EXTRA_BITS[len];
-  const distCost = new Int32Array(32769);
-  for (let d = 1; d <= 32768; d++) distCost[d] = (distLengths[DIST_CODE[d]] || 15) + DIST_EXTRA_BITS[d];
+  const distCodeCost = new Int32Array(32);
+  for (let c = 0; c < 32; c++) distCodeCost[c] = distLengths[c] || 15;
+  const pairLens = matches.pairLens;
+  const pairDists = matches.pairDists;
   for (let i = end - 1; i >= start; i--) {
     const at = i - start;
     let best = litCost[data[i]] + cost[at + 1];
     let bl = 0;
     let bd = 0;
-    for (let pair = 0; pair < 2; pair++) {
-      const maxLen = Math.min(matches.pairLens[pair][i], end - i);
+    let seenDistA = 0;
+    let seenDistB = 0;
+    let seenDistC = 0;
+    let seenDistD = 0;
+    for (let pair = 0; pair < pairLens.length; pair++) {
+      const maxLen = Math.min(pairLens[pair][i], end - i);
       if (maxLen < 3) continue;
-      const d = matches.pairDists[pair][i];
-      const dc = distCost[d];
+      const d = pairDists[pair][i];
+      if (d === seenDistA || d === seenDistB || d === seenDistC || d === seenDistD) continue;
+      if (!seenDistA) seenDistA = d; else if (!seenDistB) seenDistB = d; else if (!seenDistC) seenDistC = d; else seenDistD = d;
+      const dc = distCodeCost[DIST_CODE[d]] + DIST_EXTRA_BITS[d];
+      let sawMax = false;
       for (const len of LEN_CANDIDATES) {
         if (len > maxLen) break;
+        if (len === maxLen) sawMax = true;
         const c = lenCost[len] + dc + cost[at + len];
         if (c < best) {
           best = c;
@@ -715,7 +828,7 @@ function optimalChoicesBlock(data, matches, litLengths, distLengths, start, end,
           bd = d;
         }
       }
-      if (LEN_CANDIDATES.indexOf(maxLen) < 0) {
+      if (!sawMax) {
         const c = lenCost[maxLen] + dc + cost[at + maxLen];
         if (c < best) {
           best = c;
@@ -743,7 +856,7 @@ function encodeDeflate(data, choices, blockSize) {
     }
   }
   boundaries.push(n);
-  const writer = new BitWriter();
+  const writer = new BitWriter(n + (n >> 1) + 1024);
   const order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
   for (let bi = 0; bi + 1 < boundaries.length; bi++) {
     const start = boundaries[bi];
@@ -775,6 +888,55 @@ function encodeDeflate(data, choices, blockSize) {
     const clLengths = limitedLengths(clFreq, 7);
     let hclen = 4;
     for (let i = order.length - 1; i >= 0; i--) if (clLengths[order[i]] > 0) { hclen = Math.max(4, i + 1); break; }
+    const fixedLit = new Array(288);
+    for (let s = 0; s < 288; s++) fixedLit[s] = s < 144 ? 8 : s < 256 ? 9 : s < 280 ? 7 : 8;
+    let dynBits = 3 + 5 + 5 + 4 + 3 * hclen;
+    for (const r of rle) dynBits += clLengths[r.sym] + r.bits;
+    let fixedBits = 3;
+    for (let i = start; i < end;) {
+      const len = choices.choiceLen[i];
+      if (len >= 3) {
+        const d = choices.choiceDist[i];
+        dynBits += litLengths[LEN_CODE[len]] + LEN_EXTRA_BITS[len] + distLengths[DIST_CODE[d]] + DIST_EXTRA_BITS[d];
+        fixedBits += fixedLit[LEN_CODE[len]] + LEN_EXTRA_BITS[len] + 5 + DIST_EXTRA_BITS[d];
+        i += len;
+      } else {
+        dynBits += litLengths[data[i]];
+        fixedBits += fixedLit[data[i]];
+        i++;
+      }
+    }
+    dynBits += litLengths[256];
+    fixedBits += fixedLit[256];
+    if (fixedBits < dynBits) {
+      const fixedLitCodes = canonicalCodes(fixedLit);
+      const fixedLitRev = revCodes(fixedLitCodes, fixedLit);
+      const fixedDistLengths = new Array(32).fill(5);
+      const fixedDistCodes = canonicalCodes(fixedDistLengths);
+      const fixedDistRev = revCodes(fixedDistCodes, fixedDistLengths);
+      writer.writeBits(bi + 2 === boundaries.length ? 1 : 0, 1);
+      writer.writeBits(1, 2);
+      let i = start;
+      while (i < end) {
+        const len = choices.choiceLen[i];
+        if (len >= 3) {
+          const lc = LEN_CODE[len];
+          writer.writeRev(fixedLitRev[lc], fixedLit[lc]);
+          if (LEN_EXTRA_BITS[len]) writer.writeBits(LEN_EXTRA_VAL[len], LEN_EXTRA_BITS[len]);
+          const d = choices.choiceDist[i];
+          const dc = DIST_CODE[d];
+          writer.writeRev(fixedDistRev[dc], 5);
+          if (DIST_EXTRA_BITS[d]) writer.writeBits(DIST_EXTRA_VAL[d], DIST_EXTRA_BITS[d]);
+          i += len;
+        } else {
+          const b = data[i];
+          writer.writeRev(fixedLitRev[b], fixedLit[b]);
+          i++;
+        }
+      }
+      writer.writeRev(fixedLitRev[256], fixedLit[256]);
+      continue;
+    }
     writer.writeBits(bi + 2 === boundaries.length ? 1 : 0, 1);
     writer.writeBits(2, 2);
     writer.writeBits(hlit - 257, 5);
@@ -782,31 +944,34 @@ function encodeDeflate(data, choices, blockSize) {
     writer.writeBits(hclen - 4, 4);
     for (let i = 0; i < hclen; i++) writer.writeBits(clLengths[order[i]], 3);
     const clCodes = canonicalCodes(clLengths);
+    const clRev = revCodes(clCodes, clLengths);
     for (const r of rle) {
-      writer.writeCode(clCodes[r.sym], clLengths[r.sym]);
+      writer.writeRev(clRev[r.sym], clLengths[r.sym]);
       if (r.bits) writer.writeBits(r.extra, r.bits);
     }
     const litCodes = canonicalCodes(litLengths);
     const distCodes = canonicalCodes(distLengths);
+    const litRev = revCodes(litCodes, litLengths);
+    const distRev = revCodes(distCodes, distLengths);
     let i = start;
     while (i < end) {
       const len = choices.choiceLen[i];
       if (len >= 3) {
         const lc = LEN_CODE[len];
-        writer.writeCode(litCodes[lc], litLengths[lc]);
+        writer.writeRev(litRev[lc], litLengths[lc]);
         if (LEN_EXTRA_BITS[len]) writer.writeBits(LEN_EXTRA_VAL[len], LEN_EXTRA_BITS[len]);
         const d = choices.choiceDist[i];
         const dc = DIST_CODE[d];
-        writer.writeCode(distCodes[dc], distLengths[dc]);
+        writer.writeRev(distRev[dc], distLengths[dc]);
         if (DIST_EXTRA_BITS[d]) writer.writeBits(DIST_EXTRA_VAL[d], DIST_EXTRA_BITS[d]);
         i += len;
       } else {
         const b = data[i];
-        writer.writeCode(litCodes[b], litLengths[b]);
+        writer.writeRev(litRev[b], litLengths[b]);
         i++;
       }
     }
-    writer.writeCode(litCodes[256], litLengths[256]);
+    writer.writeRev(litRev[256], litLengths[256]);
   }
   const body = writer.finish();
   const tail = Buffer.alloc(4);
@@ -817,14 +982,14 @@ function encodeDeflate(data, choices, blockSize) {
 function customDeflate(data, stride = 0) {
   const matches = findMatches(data, stride);
   const choices = greedyChoices(data, matches);
-  const blockSize = 192 * 1024;
+  const blockSize = 128 * 1024;
   const globalFreq = countFreq(data, choices);
   let litLengths = limitedLengths(globalFreq.lit, 15);
   let distLengths = limitedLengths(globalFreq.dist, 15);
   for (let start = 0; start < data.length; start += blockSize) {
     const end = Math.min(data.length, start + blockSize);
     optimalChoicesBlock(data, matches, litLengths, distLengths, start, end, choices.choiceLen, choices.choiceDist);
-    for (let iter = 0; iter < 1; iter++) {
+    for (let iter = 0; iter < (data.length > 2000000 ? 1 : 2); iter++) {
       const freq = countFreq(data, choices, start, end);
       litLengths = limitedLengths(freq.lit, 15);
       distLengths = limitedLengths(freq.dist, 15);
@@ -832,7 +997,7 @@ function customDeflate(data, stride = 0) {
     }
   }
   let best = null;
-  for (const bs of [blockSize, blockSize * 2]) {
+  for (const bs of [64 * 1024, blockSize, blockSize * 2]) {
     const encoded = encodeDeflate(data, choices, bs);
     if (!best || encoded.length < best.length) best = encoded;
   }
@@ -841,49 +1006,55 @@ function customDeflate(data, stride = 0) {
 
 function compressBest(img) {
   const candidates = buildCandidates(img);
-  const strategies = [
-    { fixed: 0 }, { fixed: 2 }, { fixed: 4 },
-    { mode: "entropy" },
-  ];
-  const baseOpts = { level: 9, memLevel: 9, strategy: zlib.constants.Z_DEFAULT_STRATEGY };
+  const quickOpts = { level: 6, memLevel: 9, strategy: zlib.constants.Z_DEFAULT_STRATEGY };
+  const bestZlib = (filtered) => zlib.deflateSync(filtered, { level: 9, memLevel: 9, strategy: zlib.constants.Z_DEFAULT_STRATEGY });
   let candList = candidates;
   const palettes = candidates.filter((c) => c.colorType === 3);
   if (palettes.length > 1) {
-    let bestPal = null;
-    let bestSize = Infinity;
-    for (const pal of palettes) {
-      const f = makeFiltered(pal, img.width, img.height, { fixed: 0 });
-      const size = overhead(pal) + zlib.deflateSync(f, baseOpts).length;
-      if (size < bestSize) {
-        bestSize = size;
-        bestPal = pal;
+    const scored = palettes.map((pal) => {
+      let size = Infinity;
+      for (const strategy of [{ mode: "entropy" }]) {
+        const f = makeFiltered(pal, img.width, img.height, strategy);
+        size = Math.min(size, overhead(pal) + zlib.deflateSync(f, quickOpts).length);
       }
-    }
-    candList = candidates.filter((c) => c.colorType !== 3 || c === bestPal);
+      return { pal, size };
+    }).sort((a, b) => a.size - b.size);
+    const keep = new Set(scored.slice(0, 1).map((x) => x.pal));
+    candList = candidates.filter((c) => c.colorType !== 3 || keep.has(c));
   }
   const trials = [];
   for (const candidate of candList) {
     const oh = overhead(candidate);
-    for (const strategy of strategies) {
-      const filtered = makeFiltered(candidate, img.width, img.height, strategy);
-      const compressed = zlib.deflateSync(filtered, baseOpts);
+    const filteredList = [];
+    if (candidate.bpp > 1) {
+      filteredList.push(makeFilteredBand(candidate, img.width, img.height));
+    } else {
+      const ranked = [];
+      for (const strategy of [{ fixed: 0 }, { fixed: 2 }, { mode: "entropy" }]) {
+        const filtered = makeFiltered(candidate, img.width, img.height, strategy);
+        ranked.push({ filtered, quick: zlib.deflateSync(filtered, quickOpts).length });
+      }
+      ranked.sort((a, b) => a.quick - b.quick);
+      filteredList.push(makeFilteredBand(candidate, img.width, img.height));
+      filteredList.push(ranked[0].filtered);
+    }
+    for (const filtered of filteredList) {
+      const compressed = bestZlib(filtered);
       trials.push({ candidate, filtered, compressed, total: oh + compressed.length });
     }
-    const bandFiltered = makeFilteredBand(candidate, img.width, img.height);
-    const bandCompressed = zlib.deflateSync(bandFiltered, baseOpts);
-    trials.push({ candidate, filtered: bandFiltered, compressed: bandCompressed, total: oh + bandCompressed.length });
   }
   trials.sort((a, b) => a.total - b.total);
   let best = trials[0];
-  for (const trial of trials.slice(0, 1)) {
+  const customTrials = trials.slice(0, 1);
+  if (trials[0].candidate.bpp === 1 && trials[0].candidate.colorType === 3) {
+    const grey = trials.find((t) => t.candidate.colorType === 0);
+    if (grey) customTrials.push(grey);
+    else if (trials[1] && trials[1].candidate === trials[0].candidate) customTrials.push(trials[1]);
+  }
+  for (const trial of customTrials) {
     const compressed = customDeflate(trial.filtered, img.width * trial.candidate.bpp + 1);
     const total = overhead(trial.candidate) + compressed.length;
     if (total < best.total) best = { candidate: trial.candidate, filtered: trial.filtered, compressed, total };
-  }
-  if (best === trials[0]) {
-    const z9 = zlib.deflateSync(best.filtered, { level: 9, memLevel: 9, strategy: zlib.constants.Z_DEFAULT_STRATEGY });
-    const z9total = overhead(best.candidate) + z9.length;
-    if (z9total < best.total) best = { candidate: best.candidate, filtered: best.filtered, compressed: z9, total: z9total };
   }
   return encodePng(img, best.candidate, best.compressed);
 }
