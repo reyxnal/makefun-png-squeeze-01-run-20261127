@@ -9,6 +9,7 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { inflateSync, deflateSync, constants } from 'node:zlib';
+import { Worker, isMainThread, workerData } from 'node:worker_threads';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -295,8 +296,8 @@ function extraChunksOf(form) {
 }
 
 function deflateConfig(n, rowLen) {
-  if (n <= 1200000) return { chainLimit: 48, iterations: 2, allLengths: false, splitStep: 900, splitRounds: 1, blockRounds: 0, rowLen };
-  return { chainLimit: 36, iterations: 2, allLengths: false, splitStep: 1800, splitRounds: 1, blockRounds: 0, rowLen };
+  if (n <= 1200000) return { chainLimit: 128, iterations: 5, allLengths: false, splitStep: 400, splitRounds: 1, blockRounds: 1, rowLen };
+  return { chainLimit: 64, iterations: 3, allLengths: false, splitStep: 600, splitRounds: 1, blockRounds: 1, rowLen };
 }
 
 function squeeze(w, h, rgba) {
@@ -432,7 +433,7 @@ function findMatches(data, chainLimit, rowLen = 0) {
     let h6n = 0;
     if (i + 5 < n) {
       let cand = head6[hash6(i)];
-      let chain = 112;
+      let chain = 96;
       const word = words[i];
       const b4 = data[i + 4], b5 = data[i + 5];
       let h6best = 0;
@@ -865,11 +866,17 @@ function deflateOptimal(data, { chainLimit = 96, iterations = 4, allLengths = fa
   let litCosts = init.litCosts;
   let distCosts = init.distCosts;
   let syms = null;
+  let prevBits = Infinity;
   for (let it = 0; it < iterations; it++) {
     syms = parseRange(data, 0, data.length, mLen, mDist, recLen, recDist, recCount, litCosts, distCosts, allLengths);
     const { litCounts, distCounts } = countSymbols(syms);
     const c = costsFromCounts(litCounts, distCounts);
     litCosts = c.litCosts; distCosts = c.distCosts;
+    let bits = 0;
+    for (let i2 = 0; i2 < 288; i2++) bits += litCounts[i2] * litCosts[i2];
+    for (let i2 = 0; i2 < 30; i2++) bits += distCounts[i2] * distCosts[i2];
+    if (prevBits - bits < prevBits * 0.0003) break;
+    prevBits = bits;
   }
   let blocks = null;
   for (let round = 0; round < splitRounds; round++) {
@@ -904,8 +911,27 @@ function deflateOptimal(data, { chainLimit = 96, iterations = 4, allLengths = fa
   return { buf: out, litCosts };
 }
 
-for (const id of readdirSync(I).sort()) {
+function runOne(id) {
   const { w, h, rgba } = decodePng(readFileSync(join(I, id, 'image.png')));
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'image.png'), squeeze(w, h, rgba));
+}
+if (!isMainThread) {
+  runOne(workerData.id);
+} else {
+  const ids = readdirSync(I).sort();
+  const NW = Math.min(8, ids.length);
+  let next = 0;
+  const workers = [];
+  for (let k = 0; k < NW; k++) {
+    const spawn = () => {
+      if (next >= ids.length) return;
+      const id = ids[next++];
+      const wk = new Worker(new URL(import.meta.url), { workerData: { id } });
+      wk.on('exit', (code) => { if (code !== 0) process.exitCode = code; spawn(); });
+      wk.on('error', () => { process.exitCode = 1; });
+      workers.push(wk);
+    };
+    spawn();
+  }
 }
