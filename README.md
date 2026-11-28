@@ -1,19 +1,24 @@
-[![make.fun competition](https://make.fun/badge/png-squeeze-01-run-20261127.svg)](https://make.fun/bounty/png-squeeze-01-run-20261127)
-[![rank](https://make.fun/badge/png-squeeze-01-run-20261127/reyxnal/makefun-png-squeeze-01-run-20261127/rank.svg)](https://make.fun/bounty/png-squeeze-01-run-20261127/leaderboard)
-[![reward](https://make.fun/badge/png-squeeze-01-run-20261127/reyxnal/makefun-png-squeeze-01-run-20261127/reward.svg)](https://make.fun/bounty/png-squeeze-01-run-20261127)
+# makefun-png-squeeze-entry
 
-# PNG squeeze entry
+[![make.fun](https://make.fun/badge/png-squeeze-01-run-20261127.svg)](https://make.fun)
+[![rank](https://make.fun/badge/png-squeeze-01-run-20261127/reyxnal/makefun-png-squeeze-01-run-20261127/rank.svg)](https://make.fun)
+[![reward](https://make.fun/badge/png-squeeze-01-run-20261127/reyxnal/makefun-png-squeeze-01-run-20261127/reward.svg)](https://make.fun)
 
-A deterministic Node 22 program for the make.fun png-squeeze bounty. It reads
-each 1280x720 RGBA screenshot, applies exact colour-type and palette
-reductions where lossless, searches PNG row filters, and writes the smallest
-valid PNG it finds with Node's built-in zlib.
+A lossless PNG re-encoder for the make.fun png-squeeze contest. `main.ts`
+decodes each screenshot to RGBA, picks the best lossless colour reduction
+(palette, grey, grey+alpha, RGB, or RGBA), screens several row-filter
+strategies, then re-encodes the winning filtered stream with an
+optimal-parsing DEFLATE: hash-chain match finding, dynamic-programming
+parse under an iterated Huffman cost model, block splitting, and one
+filter-refinement round against the literal-cost model. The smallest
+resulting file wins; every work budget is a fixed count, so two runs write
+identical bytes.
 
-Run as the grader does:
+Run the harness entry with:
 
 ```sh
 node main.ts
 ```
 
-It reads `/input/<id>/image.png` and writes `/output/<id>/image.png`, creating
-output directories as needed.
+It reads `image.png` from `MAKEFUN_INPUT_DIR` (default `/input`) and
+writes the squeezed PNG to `MAKEFUN_OUTPUT_DIR` (default `/output`).
